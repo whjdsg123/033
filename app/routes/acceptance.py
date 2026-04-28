@@ -335,8 +335,11 @@ def archive_acceptance(acceptance_id):
 @acceptance_bp.route('/pending-review', methods=['GET'])
 @jwt_required()
 def get_pending_review():
-    acceptances = AcceptanceApplication.query.filter_by(
-        status=AcceptanceStatus.PENDING_REVIEW.value
+    acceptances = AcceptanceApplication.query.filter(
+        AcceptanceApplication.status.in_([
+            AcceptanceStatus.PENDING_REVIEW.value,
+            AcceptanceStatus.BLOCKED.value
+        ])
     ).order_by(AcceptanceApplication.application_time.desc()).all()
     
     return jsonify([{
@@ -348,5 +351,158 @@ def get_pending_review():
         'work_content': a.work_content,
         'is_duplicate': a.is_duplicate,
         'duplicate_with_id': a.duplicate_with_id,
+        'duplicate_confidence': float(a.duplicate_confidence) if a.duplicate_confidence else None,
+        'status': a.status,
+        'block_reason': a.block_reason,
         'application_time': str(a.application_time) if a.application_time else None
     } for a in acceptances]), 200
+
+
+@acceptance_bp.route('/blocked', methods=['GET'])
+@jwt_required()
+def get_blocked_acceptances():
+    acceptances = AcceptanceApplication.query.filter_by(
+        status=AcceptanceStatus.BLOCKED.value
+    ).order_by(AcceptanceApplication.application_time.desc()).all()
+    
+    return jsonify([{
+        'id': a.id,
+        'project_id': a.project_id,
+        'application_code': a.application_code,
+        'acceptance_type': a.acceptance_type,
+        'work_section': a.work_section,
+        'work_content': a.work_content,
+        'is_duplicate': a.is_duplicate,
+        'duplicate_with_id': a.duplicate_with_id,
+        'duplicate_confidence': float(a.duplicate_confidence) if a.duplicate_confidence else None,
+        'block_reason': a.block_reason,
+        'application_time': str(a.application_time) if a.application_time else None
+    } for a in acceptances]), 200
+
+
+@acceptance_bp.route('/<int:acceptance_id>/unblock', methods=['POST'])
+@jwt_required()
+def unblock_acceptance(acceptance_id):
+    acceptance = AcceptanceApplication.query.get(acceptance_id)
+    user_id = get_jwt_identity()
+    
+    if not acceptance:
+        return jsonify({'message': '验收申请不存在'}), 404
+    
+    if acceptance.status != AcceptanceStatus.BLOCKED.value:
+        return jsonify({'message': '非拦截状态，无法解除拦截'}), 400
+    
+    data = request.get_json() or {}
+    comment = data.get('comment')
+    
+    success, message = acceptance.unblock(user_id, comment)
+    
+    if success:
+        db.session.commit()
+        
+        from app.models.project import Project
+        project = Project.query.get(acceptance.project_id)
+        if project:
+            from app.services.notification_service import NotificationService
+            NotificationService.send_site_message(
+                recipient_id=acceptance.submitter_id,
+                title=f"验收单解除拦截：{acceptance.application_code}",
+                content=f"您提交的验收单（{acceptance.application_code}）已由监理解除拦截，进入审核流程。\n监理备注：{comment or '无'}",
+                is_important=True,
+                related_type='acceptance',
+                related_id=acceptance.id
+            )
+        
+        return jsonify({
+            'message': message,
+            'status': acceptance.status
+        }), 200
+    
+    return jsonify({'message': message}), 400
+
+
+@acceptance_bp.route('/<int:acceptance_id>/duplicate-check-history', methods=['GET'])
+@jwt_required()
+def get_duplicate_check_history(acceptance_id):
+    acceptance = AcceptanceApplication.query.get(acceptance_id)
+    
+    if not acceptance:
+        return jsonify({'message': '验收申请不存在'}), 404
+    
+    from app.models.acceptance import DuplicateCheckHistory
+    
+    history = DuplicateCheckHistory.query.filter_by(
+        acceptance_application_id=acceptance_id
+    ).order_by(DuplicateCheckHistory.check_time.desc()).all()
+    
+    return jsonify([{
+        'id': h.id,
+        'is_duplicate': h.is_duplicate,
+        'duplicate_with_id': h.duplicate_with_id,
+        'confidence': float(h.confidence) if h.confidence else None,
+        'check_time': str(h.check_time) if h.check_time else None,
+        'check_days': h.check_days,
+        'check_level': h.check_level
+    } for h in history]), 200
+
+
+@acceptance_bp.route('/<int:acceptance_id>/approve', methods=['POST'])
+@jwt_required()
+def approve_acceptance(acceptance_id):
+    acceptance = AcceptanceApplication.query.get(acceptance_id)
+    user_id = get_jwt_identity()
+    
+    if not acceptance:
+        return jsonify({'message': '验收申请不存在'}), 404
+    
+    if acceptance.status == AcceptanceStatus.BLOCKED.value:
+        unblock_success, unblock_msg = acceptance.unblock(user_id)
+        if not unblock_success:
+            return jsonify({'message': f'解除拦截失败：{unblock_msg}'}), 400
+    
+    if acceptance.status != AcceptanceStatus.PENDING_REVIEW.value:
+        return jsonify({'message': '只能审核待审核状态的申请'}), 400
+    
+    data = request.get_json() or {}
+    comment = data.get('comment')
+    
+    success, message = acceptance.review_approve(user_id, comment)
+    
+    if success:
+        db.session.commit()
+        return jsonify({
+            'message': message,
+            'status': acceptance.status
+        }), 200
+    
+    return jsonify({'message': message}), 400
+
+
+@acceptance_bp.route('/<int:acceptance_id>/reject', methods=['POST'])
+@jwt_required()
+def reject_acceptance(acceptance_id):
+    acceptance = AcceptanceApplication.query.get(acceptance_id)
+    user_id = get_jwt_identity()
+    
+    if not acceptance:
+        return jsonify({'message': '验收申请不存在'}), 404
+    
+    if acceptance.status not in [AcceptanceStatus.PENDING_REVIEW.value, AcceptanceStatus.BLOCKED.value]:
+        return jsonify({'message': '只能审核待审核或被拦截状态的申请'}), 400
+    
+    data = request.get_json() or {}
+    comment = data.get('comment')
+    
+    if not comment:
+        return jsonify({'message': '请填写拒绝原因'}), 400
+    
+    success, message = acceptance.review_reject(user_id, comment)
+    
+    if success:
+        db.session.commit()
+        return jsonify({
+            'message': message,
+            'status': acceptance.status
+        }), 200
+    
+    return jsonify({'message': message}), 400

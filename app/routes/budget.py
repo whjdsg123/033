@@ -435,3 +435,144 @@ def confirm_paid(payment_id):
         }), 200
     
     return jsonify({'message': message}), 400
+
+
+@budget_bp.route('/auto-allocate', methods=['POST'])
+@jwt_required()
+def auto_allocate_budget():
+    data = request.get_json()
+    
+    if not data or not data.get('project_id'):
+        return jsonify({'message': '缺少必要字段'}), 400
+    
+    project_id = data.get('project_id')
+    method = data.get('method', 'equal')
+    
+    from app.services.budget_service import BudgetService
+    
+    success, message = BudgetService.auto_allocate_project_budget(project_id, method)
+    
+    if success:
+        return jsonify({
+            'message': message,
+            'allocation_method': method
+        }), 200
+    
+    return jsonify({'message': message}), 400
+
+
+@budget_bp.route('/<int:project_id>/budget-summary', methods=['GET'])
+@jwt_required()
+def get_budget_summary(project_id):
+    from app.models.project import Project
+    from app.services.budget_service import BudgetService
+    
+    project = Project.query.get(project_id)
+    if not project:
+        return jsonify({'message': '工程不存在'}), 404
+    
+    budget_items = BudgetItem.query.filter_by(project_id=project_id).all()
+    
+    total_budget = sum(item.total_budget for item in budget_items)
+    total_frozen = sum(item.frozen_amount for item in budget_items)
+    total_paid = sum(item.paid_amount for item in budget_items)
+    total_pending = sum(item.pending_amount for item in budget_items)
+    
+    remaining = total_budget - total_paid
+    available = total_budget - total_frozen - total_paid - total_pending
+    
+    budget_warnings = BudgetService.get_budget_warnings(project_id)
+    
+    monthly_allocations = []
+    from collections import defaultdict
+    monthly_dict = defaultdict(lambda: {'budget': 0, 'frozen': 0})
+    
+    monthly_records = MonthlyFrozenBudget.query.join(
+        BudgetItem, MonthlyFrozenBudget.budget_item_id == BudgetItem.id
+    ).filter(BudgetItem.project_id == project_id).all()
+    
+    for mr in monthly_records:
+        key = (mr.year, mr.month)
+        monthly_dict[key]['budget'] += float(mr.monthly_budget)
+        monthly_dict[key]['frozen'] += float(mr.frozen_amount)
+    
+    for (year, month), values in monthly_dict.items():
+        monthly_allocations.append({
+            'year': year,
+            'month': month,
+            'monthly_budget': values['budget'],
+            'frozen_amount': values['frozen'],
+            'remaining': values['budget'] - values['frozen']
+        })
+    
+    monthly_allocations.sort(key=lambda x: (x['year'], x['month']))
+    
+    return jsonify({
+        'project_id': project_id,
+        'project_name': project.project_name,
+        'summary': {
+            'total_budget': float(total_budget),
+            'total_frozen': float(total_frozen),
+            'total_paid': float(total_paid),
+            'total_pending': float(total_pending),
+            'remaining': float(remaining),
+            'available': float(available),
+            'paid_percentage': (float(total_paid) / float(total_budget) * 100) if total_budget > 0 else 0
+        },
+        'budget_warnings': budget_warnings,
+        'monthly_allocations': monthly_allocations
+    }), 200
+
+
+@budget_bp.route('/<int:project_id>/allocation-status', methods=['GET'])
+@jwt_required()
+def get_allocation_status(project_id):
+    from app.models.project import Project
+    
+    project = Project.query.get(project_id)
+    if not project:
+        return jsonify({'message': '工程不存在'}), 404
+    
+    if not project.planned_start_date or not project.planned_end_date:
+        return jsonify({
+            'project_id': project_id,
+            'can_allocate': False,
+            'reason': '工程未设置计划工期，无法自动分摊'
+        }), 200
+    
+    start_date, end_date, total_months = None, None, 0
+    try:
+        from app.services.budget_service import BudgetService
+        start_date, end_date, total_months = BudgetService.calculate_project_months(project)
+    except Exception:
+        pass
+    
+    budget_items = BudgetItem.query.filter_by(project_id=project_id).all()
+    
+    allocated_count = 0
+    unallocated_count = 0
+    
+    for item in budget_items:
+        monthly = MonthlyFrozenBudget.query.filter_by(budget_item_id=item.id).first()
+        if monthly and monthly.monthly_budget > 0:
+            allocated_count += 1
+        else:
+            unallocated_count += 1
+    
+    return jsonify({
+        'project_id': project_id,
+        'project_name': project.project_name,
+        'can_allocate': True,
+        'planned_start_date': str(project.planned_start_date) if project.planned_start_date else None,
+        'planned_end_date': str(project.planned_end_date) if project.planned_end_date else None,
+        'total_months': total_months,
+        'budget_items': {
+            'total': len(budget_items),
+            'allocated': allocated_count,
+            'unallocated': unallocated_count
+        },
+        'allocation_methods': [
+            {'value': 'equal', 'name': '等额分摊'},
+            {'value': 's_curve', 'name': 'S曲线分摊（前少后多）'}
+        ]
+    }), 200

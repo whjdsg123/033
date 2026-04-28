@@ -3,12 +3,16 @@ from flask_sqlalchemy import SQLAlchemy
 from flask_migrate import Migrate
 from flask_jwt_extended import JWTManager
 from flask_login import LoginManager
+from flask_mail import Mail
+from flask_apscheduler import APScheduler
 from config import config
 
 db = SQLAlchemy()
 migrate = Migrate()
 jwt = JWTManager()
 login_manager = LoginManager()
+mail = Mail()
+scheduler = APScheduler()
 
 
 def create_app(config_name='default'):
@@ -19,6 +23,7 @@ def create_app(config_name='default'):
     migrate.init_app(app, db)
     jwt.init_app(app)
     login_manager.init_app(app)
+    mail.init_app(app)
     
     from app.routes.project import project_bp
     from app.routes.daily_log import daily_log_bp
@@ -38,6 +43,20 @@ def create_app(config_name='default'):
     
     with app.app_context():
         db.create_all()
+    
+    if not app.debug or app.config.get('SCHEDULER_API_ENABLED', True):
+        scheduler.init_app(app)
+        
+        with app.app_context():
+            if not scheduler.running:
+                scheduler.start()
+                
+                from app.services.scheduler_service import SchedulerService
+                try:
+                    SchedulerService.init_scheduler(scheduler)
+                    app.logger.info("Scheduler started successfully")
+                except Exception as e:
+                    app.logger.error(f"Failed to initialize scheduler: {str(e)}")
     
     return app
 

@@ -481,3 +481,181 @@ def get_maintenance_alerts():
             })
     
     return jsonify(alerts), 200
+
+
+@machinery_bp.route('/<int:machinery_id>/generate-qr-token', methods=['POST'])
+@jwt_required()
+def generate_qr_token(machinery_id):
+    machine = Machinery.query.get(machinery_id)
+    user_id = get_jwt_identity()
+    
+    if not machine:
+        return jsonify({'message': '机械不存在'}), 404
+    
+    data = request.get_json() or {}
+    bind_operator = data.get('bind_operator', False)
+    
+    operator_id = user_id if bind_operator else None
+    
+    if operator_id:
+        user = User.query.get(operator_id)
+        if not user:
+            return jsonify({'message': '用户不存在'}), 404
+        
+        strict_check = current_app.config.get('MACHINERY_OPERATION_CERT_STRICT_CHECK', True)
+        if strict_check:
+            can_operate, message = machine.can_be_operated_by(user)
+            if not can_operate:
+                return jsonify({
+                    'message': f'操作证校验失败：{message}',
+                    'can_operate': False,
+                    'reason': message
+                }), 403
+    
+    token_info = machine.generate_dynamic_qr_token(operator_id)
+    
+    return jsonify({
+        'message': 'QR码令牌生成成功',
+        'session_id': token_info['session_id'],
+        'qr_content': token_info['qr_content'],
+        'machinery_id': token_info['machinery_id'],
+        'machinery_code': token_info['machinery_code'],
+        'expire_at': token_info['expire_at'],
+        'operator_bound': operator_id is not None
+    }), 200
+
+
+@machinery_bp.route('/scan-qr-start', methods=['POST'])
+@jwt_required()
+def scan_qr_start():
+    user_id = get_jwt_identity()
+    data = request.get_json()
+    
+    if not data or not data.get('session_id') or not data.get('signature'):
+        return jsonify({'message': '缺少必要参数'}), 400
+    
+    session_id = data.get('session_id')
+    signature = data.get('signature')
+    
+    from app.models.machinery import QRCodeSession
+    session = QRCodeSession.query.get(session_id)
+    
+    if not session:
+        return jsonify({'message': 'QR码会话不存在'}), 404
+    
+    machine = Machinery.query.get(session.machinery_id)
+    if not machine:
+        return jsonify({'message': '机械不存在'}), 404
+    
+    success, result = machine.verify_and_start(session_id, signature, user_id)
+    
+    if success:
+        db.session.commit()
+        return jsonify({
+            'message': result,
+            'status': machine.status,
+            'machinery_id': machine.id,
+            'machinery_code': machine.machinery_code,
+            'machinery_name': machine.machinery_name
+        }), 200
+    
+    from app.models.machinery import OperationCertVerifyLog
+    user = User.query.get(user_id)
+    verify_log = OperationCertVerifyLog(
+        user_id=user_id,
+        machinery_id=machine.id,
+        operation_level=machine.required_operation_level,
+        user_operation_level=user.operation_level if user else None,
+        cert_valid=user.is_operation_cert_valid() if user else False,
+        cert_expiry_date=user.operation_cert_validity if user else None,
+        verify_result=False,
+        verify_time=datetime.utcnow(),
+        failure_reason=result
+    )
+    db.session.add(verify_log)
+    db.session.commit()
+    
+    return jsonify({
+        'message': f'启动失败：{result}',
+        'can_start': False,
+        'reason': result
+    }), 400
+
+
+@machinery_bp.route('/<int:machinery_id>/verify-operator', methods=['POST'])
+@jwt_required()
+def verify_operator(machinery_id):
+    machine = Machinery.query.get(machinery_id)
+    user_id = get_jwt_identity()
+    
+    if not machine:
+        return jsonify({'message': '机械不存在'}), 404
+    
+    user = User.query.get(user_id)
+    if not user:
+        return jsonify({'message': '用户不存在'}), 404
+    
+    can_operate, message = machine.can_be_operated_by(user)
+    
+    from app.models.machinery import OperationCertVerifyLog
+    verify_log = OperationCertVerifyLog(
+        user_id=user_id,
+        machinery_id=machine.id,
+        operation_level=machine.required_operation_level,
+        user_operation_level=user.operation_level,
+        cert_valid=user.is_operation_cert_valid(),
+        cert_expiry_date=user.operation_cert_validity,
+        verify_result=can_operate,
+        verify_time=datetime.utcnow(),
+        failure_reason=None if can_operate else message
+    )
+    db.session.add(verify_log)
+    db.session.commit()
+    
+    return jsonify({
+        'can_operate': can_operate,
+        'message': message,
+        'verification': {
+            'machinery_id': machine.id,
+            'machinery_code': machine.machinery_code,
+            'required_level': machine.required_operation_level,
+            'user_level': user.operation_level,
+            'cert_valid': user.is_operation_cert_valid(),
+            'cert_expiry': str(user.operation_cert_validity) if user.operation_cert_validity else None
+        }
+    }), 200
+
+
+@machinery_bp.route('/cert-verify-logs', methods=['GET'])
+@jwt_required()
+def get_cert_verify_logs():
+    from app.models.machinery import OperationCertVerifyLog
+    
+    user_id = request.args.get('user_id', type=int)
+    machinery_id = request.args.get('machinery_id', type=int)
+    limit = request.args.get('limit', 100, type=int)
+    
+    query = OperationCertVerifyLog.query
+    
+    if user_id:
+        query = query.filter_by(user_id=user_id)
+    if machinery_id:
+        query = query.filter_by(machinery_id=machinery_id)
+    
+    logs = query.order_by(OperationCertVerifyLog.verify_time.desc()).limit(limit).all()
+    
+    return jsonify([{
+        'id': l.id,
+        'user_id': l.user_id,
+        'machinery_id': l.machinery_id,
+        'required_level': l.operation_level,
+        'user_level': l.user_operation_level,
+        'cert_valid': l.cert_valid,
+        'cert_expiry': str(l.cert_expiry_date) if l.cert_expiry_date else None,
+        'verify_result': l.verify_result,
+        'verify_time': str(l.verify_time) if l.verify_time else None,
+        'failure_reason': l.failure_reason
+    } for l in logs]), 200
+
+
+from flask import current_app
